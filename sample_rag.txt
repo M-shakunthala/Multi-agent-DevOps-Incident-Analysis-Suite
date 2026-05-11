@@ -1,0 +1,171 @@
+# RAG Knowledge Base – Incident Error Solutions
+
+## Purpose
+This document acts as a Retrieval-Augmented Generation (RAG) reference knowledge base for common DevOps and infrastructure incidents identified in the uploaded log file.
+
+---
+
+# 1. Payment Service Timeout Error
+
+### Error
+ERROR [payment-service] Failed to process transaction ID TXN-82931
+java.net.SocketTimeoutException: Read timed out
+
+### Possible Cause
+- Payment gateway response delay
+- Network latency between services
+- External API unavailable
+- Connection timeout value too low
+
+### Recommended Solution
+1. Verify payment gateway availability.
+2. Increase API timeout configuration.
+3. Add retry mechanism with exponential backoff.
+4. Enable circuit breaker pattern.
+5. Monitor network latency between services.
+
+### Example Fix
+payment:
+  timeout: 30s
+  retry_attempts: 3
+
+### Preventive Actions
+- Configure service health monitoring.
+- Add alerting for repeated timeout failures.
+- Use async queues for payment processing.
+
+---
+
+# 2. Database Connection Pool Exhausted
+
+### Error
+ERROR [db-service] Database connection pool exhausted
+org.postgresql.util.PSQLException: FATAL: remaining connection slots are reserved
+
+### Possible Cause
+- Too many concurrent DB connections
+- Connection leak in application
+- Pool size configured too low
+- Long-running queries
+
+### Recommended Solution
+1. Increase database max connections.
+2. Configure connection pooling properly.
+3. Close unused DB connections.
+4. Optimize slow SQL queries.
+5. Restart stuck application pods if required.
+
+### Example Fix
+spring.datasource.hikari.maximum-pool-size=50
+spring.datasource.hikari.minimum-idle=10
+
+### Preventive Actions
+- Enable query performance monitoring.
+- Use DB connection leak detection.
+- Set connection idle timeout.
+
+---
+
+# 3. API Service HTTP 500 Internal Server Error
+
+### Error
+ERROR [api-service] HTTP 500 Internal Server Error on /api/v1/orders
+Exception: Payment gateway unavailable
+
+### Possible Cause
+- Dependency service failure
+- Unhandled backend exception
+- Payment provider outage
+- Missing exception handling
+
+### Recommended Solution
+1. Check dependent payment service health.
+2. Implement proper exception handling.
+3. Return graceful fallback response.
+4. Enable centralized logging and tracing.
+5. Add retry and queue-based processing.
+
+### Example Fix
+try:
+    result = payment_client.process(order)
+except Exception:
+    return {"status": "Payment temporarily unavailable"}
+
+### Preventive Actions
+- Add API gateway fallback rules.
+- Use distributed tracing.
+- Implement dependency health checks.
+
+---
+
+# 4. High Memory Usage Warning
+
+### Error
+WARN [monitor-agent] Memory Usage High: 91%
+
+### Possible Cause
+- Memory leak
+- Excessive caching
+- Large application workloads
+- Insufficient container memory limits
+
+### Recommended Solution
+1. Analyze memory usage using monitoring tools.
+2. Restart memory-intensive pods.
+3. Increase allocated memory.
+4. Optimize cache usage.
+5. Identify memory leaks.
+
+### Example Kubernetes Fix
+resources:
+  limits:
+    memory: "4Gi"
+
+### Preventive Actions
+- Configure autoscaling.
+- Enable memory alerts.
+- Run periodic heap dump analysis.
+
+---
+
+# 5. Disk Usage Exceeded 95%
+
+### Error
+ERROR [storage-service] Disk usage exceeded 95% on /dev/sda1
+
+### Possible Cause
+- Log files growing rapidly
+- Temporary files accumulation
+- Old backups not cleaned
+- Large debug dumps
+
+### Recommended Solution
+1. Delete unnecessary temporary files.
+2. Rotate and compress logs.
+3. Remove outdated backups.
+4. Increase storage capacity.
+5. Enable automated cleanup jobs.
+
+### Example Linux Commands
+du -sh /var/log/*
+find /tmp -type f -mtime +7 -delete
+
+### Preventive Actions
+- Configure automated log rotation.
+- Set disk usage monitoring alerts.
+- Use centralized log storage.
+
+---
+
+# Suggested RAG Metadata Format
+
+{
+  "error_type": "Database Connection Pool Exhausted",
+  "severity": "Critical",
+  "service": "db-service",
+  "recommended_action": "Increase connection pool and optimize queries"
+}
+
+---
+
+# End of RAG Incident Solution Document

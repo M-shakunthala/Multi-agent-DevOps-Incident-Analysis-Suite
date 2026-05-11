@@ -1,0 +1,5 @@
+.env
+user_uploads/
+rag_store/
+__pycache__/
+*.pyc
