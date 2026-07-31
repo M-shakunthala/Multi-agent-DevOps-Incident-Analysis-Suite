@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
+
+import hashlib
 
 import numpy as np
-from openai import OpenAI
 
-from config import init_client, MODEL
 from preprocessing import LogChunk, LogPreprocessor
 
 
@@ -20,6 +20,8 @@ class Document:
 class RAGEngine:
     """Retrieval-Augmented Generation pipeline for incident logs."""
 
+    DIM = 256
+
     def __init__(self, upload_dir: str | Path = "user_uploads", store_dir: str | Path = "rag_store"):
         self.upload_dir = Path(upload_dir)
         self.store_dir = Path(store_dir)
@@ -27,24 +29,20 @@ class RAGEngine:
         self.store_dir.mkdir(parents=True, exist_ok=True)
         self.upload_preprocessor = LogPreprocessor(upload_dir=self.upload_dir)
         self.store_preprocessor = LogPreprocessor(upload_dir=self.store_dir)
-        self.client = None
         self.index: List[Document] = []
 
-    def _get_client(self):
-        if self.client is None:
-            self.client = init_client()
-        return self.client
-
     def _embed_text(self, text: str) -> List[float]:
-        client = self._get_client()
-        if client is None:
-            raise RuntimeError("OpenRouter client is not initialized.")
-
-        response = client.embeddings.create(
-            model="text-embedding-3-small",
-            input=text,
-        )
-        return response.data[0].embedding
+        """Deterministic local embedding via hashing — no external API needed."""
+        tokens = text.lower().split()
+        vec = np.zeros(self.DIM, dtype=float)
+        for token in tokens:
+            h = int(hashlib.md5(token.encode()).hexdigest(), 16)
+            idx = h % self.DIM
+            vec[idx] += 1.0
+        norm = np.linalg.norm(vec)
+        if norm > 0:
+            vec /= norm
+        return vec.tolist()
 
     def ingest(self) -> int:
         """Ingest historical RAG store files and build the vector index."""

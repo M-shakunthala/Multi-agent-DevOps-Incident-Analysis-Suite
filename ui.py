@@ -1,12 +1,10 @@
-import random
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List
 
 import streamlit as st
 
 import config as app_config
-from RAG import RAGEngine
-from notification_agent import TelegramNotificationAgent
+from langraph_engine import run_graph
 from preprocessing import LogPreprocessor
 
 
@@ -17,18 +15,24 @@ class IncidentRAGUI:
         self,
         upload_dir: str = "user_uploads",
         store_dir: str = "rag_store",
-        similarity_threshold: float = 0.75,
+        similarity_threshold: float = 0.35,
     ):
         self.upload_dir = Path(upload_dir)
         self.store_dir = Path(store_dir)
         self.upload_dir.mkdir(parents=True, exist_ok=True)
         self.store_dir.mkdir(parents=True, exist_ok=True)
+        # Clear stale uploads on startup
+        for f in self.upload_dir.iterdir():
+            if f.is_file():
+                f.unlink()
         self.preprocessor = LogPreprocessor(upload_dir=self.upload_dir)
-        self.rag_engine = RAGEngine(upload_dir=self.upload_dir, store_dir=self.store_dir)
-        self.notifier = TelegramNotificationAgent()
         self.similarity_threshold = similarity_threshold
 
     def save_uploaded_files(self, uploaded_files: List[Any]) -> List[str]:
+        # Clear old uploads before saving new ones
+        for old_file in self.upload_dir.iterdir():
+            if old_file.is_file():
+                old_file.unlink()
         saved_names = []
         for upload in uploaded_files:
             destination = self.upload_dir / upload.name
@@ -36,175 +40,15 @@ class IncidentRAGUI:
             saved_names.append(upload.name)
         return saved_names
 
-    def _build_query_from_logs(self, text: str) -> str:
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        # Extract key error/warning lines for summary
-        key_lines = []
-        for line in lines[:20]:  # Check first 20 lines
-            if any(keyword in line.upper() for keyword in ['ERROR', 'WARN', 'CRITICAL', 'FAILED', 'EXCEPTION']):
-                key_lines.append(line[:100])  # Limit line length
-        if key_lines:
-            return " ".join(key_lines)[:200]  # Limit total summary length
-        return " ".join(lines[:5])[:200] or "incident analysis"
-
-    def _simulate_jira_ticket(self, summary: str) -> dict:
-        ticket_id = f"INC-{random.randint(1000, 9999)}"
-        return {
-            "ticket_id": ticket_id,
-            "summary": summary,
-            "description": "Generated from unmatched incident logs.",
-            "status": "created",
-        }
-
-    def _extract_service_from_logs(self, text: str) -> str:
-        candidates = ["service=", "service:", "app=", "app:", "application=", "application:"]
-        lower_text = text.lower()
-        for key in candidates:
-            if key in lower_text:
-                part = lower_text.split(key, 1)[1].split()[0].strip(" ,;:\n")
-                return part
-        return "unknown-service"
-
-    def _format_solution(self, retrieved_context: str, similarity: float) -> str:
-        return (
-            f"Similar incident found in RAG with score {similarity:.2f}.\n"
-            "Returned solution/context from the vector store:\n\n"
-            f"{retrieved_context}"
-        )
-
     def analyze_uploads(self) -> dict:
         files = self.preprocessor.list_upload_files()
         if not files:
             return {"success": False, "error": "No uploaded files found."}
-
-        chunks = self.preprocessor.preprocess_all()
-        chunk_count = len(chunks)
-        raw_text = "\n\n".join(chunk.text for chunk in chunks)
-        query = self._build_query_from_logs(raw_text)
-        service_name = self._extract_service_from_logs(raw_text)
-
-        try:
-            indexed = self.rag_engine.ingest()
-        except RuntimeError as exc:
-            return {"success": False, "error": str(exc)}
-
-        if indexed == 0:
-            summary = self._build_query_from_logs(raw_text)
-            jira_ticket = self._simulate_jira_ticket(summary)
-            notification = self.notifier.notify(
-                severity="critical",
-                service=service_name,
-                issue=summary,
-                recommended_fix="A JIRA ticket has been created for this new incident.",
-                jira_ticket=jira_ticket["ticket_id"],
-                checklist=[
-                    "Review the new incident and attach log context.",
-                    "Assign an engineer to investigate.",
-                    "Monitor the service for recurrence.",
-                ],
-            )
-            for path in self.upload_dir.iterdir():
-                if path.is_file() and path.suffix.lower() in self.preprocessor.SUPPORTED_EXTENSIONS:
-                    self.rag_engine.add_history_file(path)
-            return {
-                "success": True,
-                "existing_issue": False,
-                "reason": "critical",
-                "message": "No RAG history exists yet. New incident ticket created.",
-                "jira_ticket": jira_ticket,
-                "notification": {
-                    "sent": notification.success,
-                    "error": notification.error,
-                    "message": notification.message,
-                },
-                "chunk_count": chunk_count,
-                "indexed_chunks": indexed,
-            }
-
-        try:
-            retrieved = self.rag_engine.retrieve(query, top_k=3)
-        except RuntimeError as exc:
-            return {"success": False, "error": str(exc)}
-
-        if not retrieved:
-            summary = self._build_query_from_logs(raw_text)
-            jira_ticket = self._simulate_jira_ticket(summary)
-            notification = self.notifier.notify(
-                severity="critical",
-                service=service_name,
-                issue=summary,
-                recommended_fix="A JIRA ticket has been created for this new incident.",
-                jira_ticket=jira_ticket["ticket_id"],
-                checklist=[
-                    "Review the new incident and attach log context.",
-                    "Assign an engineer to investigate.",
-                    "Monitor the service for recurrence.",
-                ],
-            )
-            for path in self.upload_dir.iterdir():
-                if path.is_file() and path.suffix.lower() in self.preprocessor.SUPPORTED_EXTENSIONS:
-                    self.rag_engine.add_history_file(path)
-            return {
-                "success": True,
-                "existing_issue": False,
-                "reason": "critical",
-                "message": "No matching incident found in RAG. JIRA ticket created.",
-                "jira_ticket": jira_ticket,
-                "notification": {
-                    "sent": notification.success,
-                    "error": notification.error,
-                    "message": notification.message,
-                },
-                "chunk_count": chunk_count,
-                "indexed_chunks": indexed,
-            }
-
-        top_chunk, top_score = retrieved[0]
-        is_existing = top_score >= self.similarity_threshold
-
-        if is_existing:
-            solution = self._format_solution(top_chunk.text, top_score)
-            return {
-                "success": True,
-                "existing_issue": True,
-                "solution": solution,
-                "top_score": top_score,
-                "chunk_count": chunk_count,
-                "indexed_chunks": indexed,
-            }
-
-        summary = self._build_query_from_logs(raw_text)
-        jira_ticket = self._simulate_jira_ticket(summary)
-        notification = self.notifier.notify(
-            severity="critical",
-            service=service_name,
-            issue=summary,
-            recommended_fix="A JIRA ticket has been created for this new incident.",
-            jira_ticket=jira_ticket["ticket_id"],
-            checklist=[
-                "Review the new incident and attach log context.",
-                "Assign an engineer to investigate.",
-                "Monitor the service for recurrence.",
-            ],
+        result = run_graph(
+            upload_dir=str(self.upload_dir),
+            store_dir=str(self.store_dir),
         )
-        for path in self.upload_dir.iterdir():
-            if path.is_file() and path.suffix.lower() in self.preprocessor.SUPPORTED_EXTENSIONS:
-                self.rag_engine.add_history_file(path)
-
-        return {
-            "success": True,
-            "existing_issue": False,
-            "reason": "critical",
-            "message": "No matching incident found in RAG. JIRA ticket created.",
-            "jira_ticket": jira_ticket,
-            "notification": {
-                "sent": notification.success,
-                "error": notification.error,
-                "message": notification.message,
-            },
-            "chunk_count": chunk_count,
-            "indexed_chunks": indexed,
-        }
+        return {"success": True, **result}
 
     def run(self) -> None:
         st.set_page_config(page_title="Incident RAG Uploader", layout="wide")
@@ -244,11 +88,16 @@ class IncidentRAGUI:
                 st.success("Existing issue found in RAG.")
                 st.code(result.get("solution"), language="text")
                 st.write(f"Top similarity score: {result.get('top_score'):.2f}")
+                if result.get("debug_scores"):
+                    st.write("All scores:", result["debug_scores"])
             else:
-                st.error("Reason: critical")
+                jira = result.get("jira_ticket", {})
+                priority = jira.get("priority", "Unknown")
+                priority_color = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}.get(priority, "⚪")
+                st.error(f"New incident detected — Priority: {priority_color} {priority}")
                 st.warning(result.get("message"))
                 st.subheader("Created JIRA ticket")
-                st.json(result.get("jira_ticket"))
+                st.json(jira)
                 notification = result.get("notification", {})
                 if notification.get("sent"):
                     st.success("Telegram notification was sent.")

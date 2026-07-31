@@ -1,0 +1,11 @@
+2026-07-30 09:00:01 INFO  [payment-service] Processing transaction batch
+2026-07-30 09:00:12 ERROR [payment-service] Failed to process transaction ID TXN-82931
+java.net.SocketTimeoutException: Read timed out
+    at java.base/sun.nio.ch.NioSocketImpl.timedRead(NioSocketImpl.java:278)
+2026-07-30 09:00:15 WARN  [monitor-agent] Memory Usage High: 91%
+2026-07-30 09:00:18 ERROR [db-service] Database connection pool exhausted
+org.postgresql.util.PSQLException: FATAL: remaining connection slots are reserved
+    at org.postgresql.core.v3.ConnectionFactoryImpl.tryConnect(ConnectionFactoryImpl.java:180)
+2026-07-30 09:00:22 ERROR [api-service] HTTP 500 Internal Server Error on /api/v1/orders
+Exception: Payment gateway unavailable
+2026-07-30 09:00:30 ERROR [storage-service] Disk usage exceeded 95% on /dev/sda1

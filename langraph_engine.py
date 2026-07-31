@@ -1,286 +1,244 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+import random
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TypedDict
+
+from langgraph.graph import StateGraph, END
 
 from RAG import RAGEngine
-from preprocessing import LogChunk, LogPreprocessor
-
+from preprocessing import LogPreprocessor
+from notification_agent import TelegramNotificationAgent
 
 logging.basicConfig(level=logging.INFO)
 
-
-@dataclass
-class AgentResult:
-    agent_name: str
-    success: bool
-    output: Any = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    error: Optional[str] = None
+SIMILARITY_THRESHOLD = 0.35
 
 
-class AgentBase:
-    name = "BaseAgent"
-    max_retries = 2
+# ── Shared State ────────────────────────────────────────────────────────────
 
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        raise NotImplementedError("Agent must implement execute().")
-
-    def run(self, state: Dict[str, Any]) -> AgentResult:
-        last_error = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                result = self.execute(state)
-                if result.success:
-                    return result
-                last_error = result.error or f"{self.name} failed without error message."
-                logging.warning("%s attempt %s failed: %s", self.name, attempt, last_error)
-            except Exception as exc:
-                last_error = str(exc)
-                logging.exception("%s raised exception on attempt %s", self.name, attempt)
-        return AgentResult(
-            agent_name=self.name,
-            success=False,
-            error=last_error,
-        )
-
-
-class LogReaderAgent(AgentBase):
-    name = "LogReaderAgent"
-
-    def __init__(self, upload_dir: str | Path = "user_uploads"):
-        self.preprocessor = LogPreprocessor(upload_dir=upload_dir)
-
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        files = self.preprocessor.list_upload_files()
-        chunks = self.preprocessor.preprocess_all()
-        state["raw_files"] = [str(path.name) for path in files]
-        state["log_chunks"] = chunks
-        state["log_text"] = "\n\n".join(chunk.text for chunk in chunks)
-        return AgentResult(
-            agent_name=self.name,
-            success=True,
-            output={
-                "file_count": len(files),
-                "chunk_count": len(chunks),
-            },
-        )
+class IncidentState(TypedDict, total=False):
+    # inputs
+    upload_dir: str
+    store_dir: str
+    # reader
+    raw_files: List[str]
+    log_text: str
+    chunk_count: int
+    # classifier
+    severity: str
+    priority: str
+    # rag
+    indexed_chunks: int
+    top_score: float
+    top_chunk_text: str
+    rag_match: bool
+    # jira
+    jira_ticket: Dict[str, Any]
+    # notification
+    notification_sent: bool
+    notification_error: Optional[str]
+    # final
+    result: Dict[str, Any]
 
 
-class SeverityClassifierAgent(AgentBase):
-    name = "SeverityClassifierAgent"
+# ── Node Functions ───────────────────────────────────────────────────────────
 
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        text = state.get("log_text", "")
-        if not text:
-            return AgentResult(agent_name=self.name, success=False, error="No log text available.")
-
-        lowered = text.lower()
-        if "critical" in lowered or "panic" in lowered or "fatal" in lowered or "error" in lowered:
-            severity = "critical"
-        elif "warn" in lowered or "warning" in lowered or "deprecated" in lowered:
-            severity = "warning"
-        else:
-            severity = "info"
-
-        state["severity"] = severity
-        return AgentResult(
-            agent_name=self.name,
-            success=True,
-            output={"severity": severity},
-        )
+def log_reader_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] log_reader_node")
+    upload_dir = state.get("upload_dir", "user_uploads")
+    preprocessor = LogPreprocessor(upload_dir=upload_dir)
+    files = preprocessor.list_upload_files()
+    chunks = preprocessor.preprocess_all()
+    state["raw_files"] = [f.name for f in files]
+    state["log_text"] = "\n\n".join(c.text for c in chunks)
+    state["chunk_count"] = len(chunks)
+    return state
 
 
-class RAGRetrieverAgent(AgentBase):
-    name = "RAGRetrieverAgent"
-
-    def __init__(self, upload_dir: str | Path = "user_uploads"):
-        self.rag_engine = RAGEngine(upload_dir=upload_dir)
-
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        query = state.get("severity") or "incident analysis"
-        if not state.get("log_chunks"):
-            return AgentResult(agent_name=self.name, success=False, error="No log chunks available for RAG retrieval.")
-
-        indexed = self.rag_engine.ingest()
-        retrieved = self.rag_engine.query(query, top_k=5)
-        state["rag_index_size"] = indexed
-        state["retrieval_context"] = retrieved["context"]
-        state["retrieved_incidents"] = retrieved["retrieved"]
-
-        return AgentResult(
-            agent_name=self.name,
-            success=True,
-            output={
-                "indexed_chunks": indexed,
-                "retrieved_count": len(retrieved["retrieved"]),
-            },
-        )
+def severity_classifier_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] severity_classifier_node")
+    text = state.get("log_text", "").upper()
+    if any(k in text for k in ["CRITICAL", "FATAL", "PANIC", "DOWN", "OUTAGE"]):
+        severity = "critical"
+        priority = "Critical"
+    elif any(k in text for k in ["ERROR", "EXCEPTION", "FAILED", "HTTP 500", "TIMEOUT"]):
+        severity = "critical"
+        priority = "High"
+    elif any(k in text for k in ["WARN", "WARNING", "SLOW", "RETRY", "THRESHOLD"]):
+        severity = "warning"
+        priority = "Medium"
+    else:
+        severity = "info"
+        priority = "Low"
+    state["severity"] = severity
+    state["priority"] = priority
+    return state
 
 
-class DecisionNodeAgent(AgentBase):
-    name = "DecisionNodeAgent"
+def rag_retriever_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] rag_retriever_node")
+    upload_dir = state.get("upload_dir", "user_uploads")
+    store_dir = state.get("store_dir", "rag_store")
+    engine = RAGEngine(upload_dir=upload_dir, store_dir=store_dir)
+    indexed = engine.ingest()
+    state["indexed_chunks"] = indexed
 
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        severity = state.get("severity", "info")
-        branch = {
-            "critical": "jira",
-            "warning": "remediation",
-            "info": "cookbook",
-        }.get(severity, "cookbook")
+    if indexed == 0:
+        state["rag_match"] = False
+        state["top_score"] = 0.0
+        state["top_chunk_text"] = ""
+        return state
 
-        state["decision_branch"] = branch
-        return AgentResult(
-            agent_name=self.name,
-            success=True,
-            output={"branch": branch},
-        )
+    log_text = state.get("log_text", "")
+    lines = [l.strip() for l in log_text.splitlines() if l.strip()]
+    key_lines = [l[:120] for l in lines if any(k in l.upper() for k in ["ERROR", "WARN", "CRITICAL", "FAILED", "EXCEPTION"])]
+    query = " ".join(key_lines)[:500] or " ".join(lines[:10])[:500] or "incident analysis"
 
-
-class JiraAgent(AgentBase):
-    name = "JiraAgent"
-
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        summary = f"Incident classified as {state.get('severity')}"
-        details = state.get("retrieval_context", "No context available")
-        ticket = {
-            "key": "RAG-1001",
-            "summary": summary,
-            "details": details,
-        }
-        state["jira_ticket"] = ticket
-        return AgentResult(agent_name=self.name, success=True, output=ticket)
+    results = engine.retrieve(query, top_k=3)
+    top_chunk, top_score = results[0]
+    state["top_score"] = top_score
+    state["top_chunk_text"] = top_chunk.text
+    state["rag_match"] = top_score >= SIMILARITY_THRESHOLD
+    return state
 
 
-class RemediationAgent(AgentBase):
-    name = "RemediationAgent"
-
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        remediation_steps = [
-            "Investigate the error trace in the retrieved context.",
-            "Validate the current deployment and configuration.",
-            "Apply hotfix or rollback if needed.",
-        ]
-        state["remediation_plan"] = remediation_steps
-        return AgentResult(agent_name=self.name, success=True, output={"steps": remediation_steps})
-
-
-class CookbookAgent(AgentBase):
-    name = "CookbookAgent"
-
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        cookbook_items = [
-            "Review the incident summary and compare with previous runs.",
-            "Follow the runbook for resilience and diagnostics.",
-            "Share findings with the incident response team.",
-        ]
-        state["cookbook_actions"] = cookbook_items
-        return AgentResult(agent_name=self.name, success=True, output={"actions": cookbook_items})
+def solution_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] solution_node — existing issue found in RAG")
+    state["result"] = {
+        "existing_issue": True,
+        "solution": (
+            f"Similar incident found in RAG with score {state['top_score']:.2f}.\n"
+            f"Returned solution/context from the vector store:\n\n{state['top_chunk_text']}"
+        ),
+        "top_score": state["top_score"],
+        "chunk_count": state.get("chunk_count", 0),
+        "indexed_chunks": state.get("indexed_chunks", 0),
+    }
+    return state
 
 
-class NotificationAgent(AgentBase):
-    name = "NotificationAgent"
+def jira_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] jira_node — creating ticket")
+    log_text = state.get("log_text", "")
+    lines = [l.strip() for l in log_text.splitlines() if l.strip()]
+    key_lines = [l[:120] for l in lines if any(k in l.upper() for k in ["ERROR", "WARN", "CRITICAL", "FAILED", "EXCEPTION"])]
+    summary = " ".join(key_lines)[:300] or "Incident detected"
 
-    def execute(self, state: Dict[str, Any]) -> AgentResult:
-        notification = {
-            "severity": state.get("severity"),
-            "decision_branch": state.get("decision_branch"),
-            "summary": state.get("jira_ticket", {}).get("summary")
-            or "No ticket created",
-            "metadata": {
-                "raw_files": state.get("raw_files", []),
-                "retrieved_incidents": state.get("retrieved_incidents", []),
-            },
-        }
-        state["notification"] = notification
-        return AgentResult(agent_name=self.name, success=True, output=notification)
+    ticket = {
+        "ticket_id": f"INC-{random.randint(1000, 9999)}",
+        "summary": summary,
+        "priority": state.get("priority", "High"),
+        "description": "Generated from unmatched incident logs.",
+        "status": "created",
+    }
+    state["jira_ticket"] = ticket
+    return state
 
 
-class MasterOrchestrator:
-    name = "LangGraphMasterOrchestrator"
+def notification_node(state: IncidentState) -> IncidentState:
+    logging.info("[Node] notification_node — sending Telegram alert")
+    upload_dir = state.get("upload_dir", "user_uploads")
+    store_dir = state.get("store_dir", "rag_store")
+    jira = state.get("jira_ticket", {})
+    log_text = state.get("log_text", "")
 
-    def __init__(self, upload_dir: str | Path = "user_uploads"):
-        self.upload_dir = upload_dir
-        self.state: Dict[str, Any] = {
-            "memory": {},
-            "history": [],
-            "errors": [],
-        }
-        self.agents = {
-            "reader": LogReaderAgent(upload_dir=upload_dir),
-            "classifier": SeverityClassifierAgent(),
-            "rag": RAGRetrieverAgent(upload_dir=upload_dir),
-            "decision": DecisionNodeAgent(),
-            "jira": JiraAgent(),
-            "remediation": RemediationAgent(),
-            "cookbook": CookbookAgent(),
-            "notification": NotificationAgent(),
-        }
+    # extract service name
+    service = "unknown-service"
+    for key in ["service=", "service:", "app=", "app:"]:
+        if key in log_text.lower():
+            part = log_text.lower().split(key, 1)[1].split()[0].strip(" ,;:\n")
+            service = part
+            break
 
-    def execute_agent(self, agent_key: str) -> AgentResult:
-        agent = self.agents[agent_key]
-        result = agent.run(self.state)
-        self.state["history"].append({
-            "agent": agent.name,
-            "success": result.success,
-            "output": result.output,
+    notifier = TelegramNotificationAgent()
+    result = notifier.notify(
+        severity="critical",
+        service=service,
+        issue=jira.get("summary", "Unknown incident"),
+        recommended_fix="A JIRA ticket has been created for this new incident.",
+        jira_ticket=jira.get("ticket_id"),
+        checklist=[
+            "Review the new incident and attach log context.",
+            "Assign an engineer to investigate.",
+            "Monitor the service for recurrence.",
+        ],
+    )
+
+    # save to rag history
+    engine = RAGEngine(upload_dir=upload_dir, store_dir=store_dir)
+    preprocessor = LogPreprocessor(upload_dir=upload_dir)
+    for path in Path(upload_dir).iterdir():
+        if path.is_file() and path.suffix.lower() in preprocessor.SUPPORTED_EXTENSIONS:
+            engine.add_history_file(path)
+
+    state["notification_sent"] = result.success
+    state["notification_error"] = result.error
+    state["result"] = {
+        "existing_issue": False,
+        "message": "No matching incident found in RAG. JIRA ticket created.",
+        "jira_ticket": jira,
+        "notification": {
+            "sent": result.success,
             "error": result.error,
-        })
-        if not result.success:
-            self.state["errors"].append({"agent": agent.name, "error": result.error})
-        return result
+        },
+        "chunk_count": state.get("chunk_count", 0),
+        "indexed_chunks": state.get("indexed_chunks", 0),
+    }
+    return state
 
-    def route_branch(self) -> List[AgentResult]:
-        branch = self.state.get("decision_branch")
-        if branch == "jira":
-            branch_agents = ["jira"]
-        elif branch == "remediation":
-            branch_agents = ["remediation"]
-        else:
-            branch_agents = ["cookbook"]
 
-        results = []
-        with ThreadPoolExecutor(max_workers=len(branch_agents)) as executor:
-            future_map = {
-                executor.submit(self.execute_agent, agent_key): agent_key
-                for agent_key in branch_agents
-            }
-            for future in as_completed(future_map):
-                results.append(future.result())
-        return results
+# ── Conditional Edge ─────────────────────────────────────────────────────────
 
-    def recover(self) -> None:
-        if self.state["errors"]:
-            logging.warning("Recovering from errors: %s", self.state["errors"])
-            self.state["memory"]["last_error"] = self.state["errors"][-1]
+def route_after_rag(state: IncidentState) -> str:
+    if state.get("rag_match"):
+        return "solution_node"
+    return "jira_node"
 
-    def run(self) -> Dict[str, Any]:
-        logging.info("Master orchestrator START")
 
-        self.execute_agent("reader")
-        self.execute_agent("classifier")
-        self.execute_agent("rag")
-        self.execute_agent("decision")
+# ── Build Graph ──────────────────────────────────────────────────────────────
 
-        branch_results = self.route_branch()
-        self.state["branch_results"] = [result.output for result in branch_results if result.success]
+def build_graph() -> Any:
+    graph = StateGraph(IncidentState)
 
-        self.execute_agent("notification")
-        self.recover()
+    graph.add_node("log_reader", log_reader_node)
+    graph.add_node("severity_classifier", severity_classifier_node)
+    graph.add_node("rag_retriever", rag_retriever_node)
+    graph.add_node("solution_node", solution_node)
+    graph.add_node("jira_node", jira_node)
+    graph.add_node("notification_node", notification_node)
 
-        logging.info("Master orchestrator END")
-        return {
-            "state": self.state,
-            "notification": self.state.get("notification"),
-            "branch_results": self.state.get("branch_results"),
-        }
+    graph.set_entry_point("log_reader")
+    graph.add_edge("log_reader", "rag_retriever")
+
+    # conditional edge — if RAG match → solution, else → jira
+    graph.add_conditional_edges(
+        "rag_retriever",
+        route_after_rag,
+        {
+            "solution_node": "solution_node",
+            "jira_node": "jira_node",
+        },
+    )
+
+    graph.add_edge("solution_node", END)
+    graph.add_edge("jira_node", "severity_classifier")
+    graph.add_edge("severity_classifier", "notification_node")
+    graph.add_edge("notification_node", END)
+
+    return graph.compile()
+
+
+def run_graph(upload_dir: str = "user_uploads", store_dir: str = "rag_store") -> Dict[str, Any]:
+    app = build_graph()
+    final_state = app.invoke({
+        "upload_dir": upload_dir,
+        "store_dir": store_dir,
+    })
+    return final_state.get("result", {})
 
 
 if __name__ == "__main__":
-    orchestrator = MasterOrchestrator(upload_dir="user_uploads")
-    output = orchestrator.run()
-    print("Orchestration result:")
-    print(output)
+    result = run_graph()
+    print("Result:", result)
